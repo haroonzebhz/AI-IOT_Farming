@@ -1,5 +1,3 @@
-
-
 """
 RoofDrip AI - Smart rooftop drip irrigation app (3D look, analytics, free Groq AI)
 Run:  streamlit run app.py
@@ -346,8 +344,8 @@ k[4].markdown(card("Saved vs hose", f"{saved:.1f} L", "#9be564"), unsafe_allow_h
 if S.tank < tank_l * 0.15:
     st.warning("Tank is almost empty. Please refill it.")
 
-t1, t2, t3, t4, t6, t9, t7, t8, t5 = st.tabs(["🏠 3D Rooftop", "📊 Analytics", "🌦 Weather & Plan", "🤖 AI Advisor",
-    "📡 IoT Hub", "☁ Virtual MQTT", "🔮 Predictions", "🧬 Crop Genomics", "🔧 Setup guide"])
+t1, t2, t3, t4, t6, t9, t10, t7, t8, t5 = st.tabs(["🏠 3D Rooftop", "📊 Analytics", "🌦 Weather & Plan", "🤖 AI Advisor",
+    "📡 IoT Hub", "☁ Virtual MQTT", "⛈ Weather AI", "🔮 Predictions", "🧬 Crop Genomics", "🔧 Setup guide"])
 
 with t1:
     left, right = st.columns([3, 1.2])
@@ -717,3 +715,150 @@ with t9:
         st.info("No messages yet. Press **Next 10 min** or **Run 6 steps** to start the virtual devices.")
     st.caption("Going real later: swap this simulator for the paho-mqtt library and a free broker such as HiveMQ Cloud. "
                "The topics and message format stay exactly the same.")
+
+# ================================================================== WEATHER AI (ensemble forecast, what-if, risks)
+HV = {"temp": "temperature_2m", "hum": "relative_humidity_2m", "rain": "precipitation",
+      "wind": "wind_speed_10m", "et": "et0_fao_evapotranspiration"}
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def hourly_ensemble(la, lo):
+    """Averages 4 free weather models (best match, ECMWF, GFS, ICON). Their disagreement = uncertainty."""
+    url = (f"https://api.open-meteo.com/v1/forecast?latitude={la}&longitude={lo}&timezone=auto&forecast_days=3"
+           "&hourly=" + ",".join(HV.values()) + "&models=best_match,ecmwf_ifs025,gfs_seamless,icon_seamless")
+    try:
+        h = pd.DataFrame(requests.get(url, timeout=10).json()["hourly"])
+        out = pd.DataFrame({"time": pd.to_datetime(h["time"])})
+        for k_, v_ in HV.items():
+            cols = [c for c in h.columns if c.startswith(v_ + "_")] or ([v_] if v_ in h else [])
+            out[k_] = h[cols].mean(axis=1)
+            out[k_ + "_sd"] = h[cols].std(axis=1).fillna(0) if len(cols) > 1 else 0.0
+        return out if len(out) >= 24 else None
+    except Exception:
+        return None
+
+def demo_hourly():
+    t = pd.date_range(pd.Timestamp.now().floor("h"), periods=72, freq="h"); x = np.arange(72); hr = t.hour.values
+    rng = np.random.default_rng(3)
+    df_ = pd.DataFrame({"time": t, "temp": 31 + 7 * np.sin((hr - 9) / 24 * 2 * np.pi) + rng.normal(0, .4, 72),
+                        "hum": np.clip(55 - 20 * np.sin((hr - 9) / 24 * 2 * np.pi) + (x > 30) * 25, 20, 100),
+                        "rain": np.where((x > 32) & (x < 37), 2.5, 0.0), "wind": 12 + 6 * np.sin(x / 6) + (x > 30) * 14,
+                        "et": np.maximum(0, np.sin((hr - 6) / 12 * np.pi)) * .6})
+    for c in HV: df_[c + "_sd"] = df_[c].abs() * .06 + .1
+    return df_
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def geocode(q):
+    try:
+        return requests.get("https://geocoding-api.open-meteo.com/v1/search", params={"name": q, "count": 5},
+                            timeout=8).json().get("results", [])
+    except Exception:
+        return []
+
+with t10:
+    st.subheader("Weather AI: 72-hour farm forecast")
+    st.caption("Four free weather models are combined. When they disagree, the forecast is less certain, and you see that as a shaded band.")
+    g1, g2 = st.columns([2, 1])
+    q = g1.text_input("Search another place (optional)", "", placeholder="e.g. Murree, Faisalabad, Multan")
+    wlat, wlon, wname = lat, lon, place
+    if q:
+        res = geocode(q)
+        if res:
+            ix = g1.selectbox("Pick the match", range(len(res)),
+                              format_func=lambda i: f"{res[i]['name']}, {res[i].get('admin1', '')}, {res[i]['country']}")
+            wlat, wlon, wname = res[ix]["latitude"], res[ix]["longitude"], res[ix]["name"]
+        else:
+            g1.warning("Place not found. Showing your farm location.")
+    g2.map(pd.DataFrame({"lat": [wlat], "lon": [wlon]}), size=3000, height=150)
+
+    wx = hourly_ensemble(round(wlat, 3), round(wlon, 3))
+    if wx is None:
+        wx = demo_hourly(); st.info("Live forecast is not reachable, so demo weather is shown.")
+    w1, w2, w3, w4 = st.columns(4)
+    horizon = w1.select_slider("Hours ahead", [24, 48, 72], 72)
+    dT = w2.slider("What-if: temperature change °C", -5.0, 8.0, 0.0, .5)
+    rx = w3.slider("What-if: rain multiplier", 0.0, 3.0, 1.0, .1)
+    wlim = w4.slider("Wind alert km/h", 15, 60, 30)
+
+    df = wx.head(horizon).copy()
+    if df["et"].isna().all():                      # some models omit evaporation, so estimate from the day's ET
+        shape = np.maximum(0, np.sin((df["time"].dt.hour - 6) / 12 * np.pi))
+        df["et"] = shape * float(d["et0_fao_evapotranspiration"].iloc[0]) / 7.6
+    df = df.fillna(0)
+    df["temp"] += dT; df["rain"] = df["rain"].clip(lower=0) * rx; df["et"] = df["et"].clip(lower=0) * (1 + .04 * dT)
+    conf = 100 * (1 - .5 * np.clip(df["temp_sd"].mean() / 3, 0, 1) - .5 * np.clip(df["rain_sd"].mean() / 1.5, 0, 1))
+    c1, c2, c3, c4 = st.columns(4)
+    c1.markdown(card("Hottest hour", f"{df['temp'].max():.0f}°C", "#ffc857"), unsafe_allow_html=True)
+    c2.markdown(card("Total rain", f"{df['rain'].sum():.1f} mm", "#3fd0e0"), unsafe_allow_html=True)
+    c3.markdown(card("Peak wind", f"{df['wind'].max():.0f} km/h"), unsafe_allow_html=True)
+    c4.markdown(card("Forecast confidence", f"{conf:.0f}%", "#9be564" if conf >= 70 else "#ffc857"), unsafe_allow_html=True)
+
+    metric = st.radio("Show", ["Temperature °C", "Rain mm", "Humidity %", "Wind km/h"], horizontal=True)
+    col_ = {"Temperature °C": "temp", "Rain mm": "rain", "Humidity %": "hum", "Wind km/h": "wind"}[metric]
+    sd = df[col_ + "_sd"]
+    fw = go.Figure()
+    fw.add_trace(go.Scatter(x=df["time"], y=df[col_] + 1.5 * sd, line=dict(width=0), showlegend=False))
+    fw.add_trace(go.Scatter(x=df["time"], y=(df[col_] - 1.5 * sd).clip(lower=0), fill="tonexty", line=dict(width=0),
+                            fillcolor="rgba(63,208,224,.25)", name="Model disagreement"))
+    fw.add_trace(go.Scatter(x=df["time"], y=df[col_], name=metric, line=dict(color="#3fd0e0", width=4)))
+    fw.update_layout(height=320, hovermode="x unified", paper_bgcolor="rgba(0,0,0,0)",
+                     plot_bgcolor="rgba(18,50,58,.5)", font=dict(color="#e8f4f2"))
+    fw.update_xaxes(rangeslider_visible=True)
+    st.plotly_chart(fw, width="stretch")
+
+    tt = st.slider("Time travel: drag to any hour", 0, len(df) - 1, 0)
+    r_ = df.iloc[tt]
+    st.write(f"**{r_['time']:%A %d %b, %I %p}**")
+    t1_, t2_, t3_, t4_ = st.columns(4)
+    t1_.markdown(card("Temperature", f"{r_['temp']:.0f}°C", "#ffc857"), unsafe_allow_html=True)
+    t2_.markdown(card("Rain", f"{r_['rain']:.1f} mm", "#3fd0e0"), unsafe_allow_html=True)
+    t3_.markdown(card("Humidity", f"{r_['hum']:.0f}%"), unsafe_allow_html=True)
+    t4_.markdown(card("Wind", f"{r_['wind']:.0f} km/h"), unsafe_allow_html=True)
+
+    st.subheader("Predicted soil moisture for each bed")
+    sim, rows_w = {}, []
+    for i in range(n_beds):
+        c = CROPS[crop_names[i]]; m = S.beds[i]["moist"]; path = []
+        for rr, ee in zip(df["rain"], df["et"]):      # bucket model: rain adds, evaporation removes
+            m = float(np.clip(m + (.8 * rr - ee * c["kc"]) * 100 / 60, 5, 100)); path.append(m)
+        sim[i] = path
+        j = next((j_ for j_, v_ in enumerate(path) if v_ < c["low"]), None)
+        adv = ("No watering needed" if j is None else "Water now" if j < 6 else
+               f"Water before {(df['time'].iloc[j] - pd.Timedelta(hours=2)):%a %I %p}")
+        rows_w.append({"Bed": f"Bed {i+1}", "Crop": crop_names[i], "Now %": round(S.beds[i]["moist"]),
+                       "Lowest %": round(min(path)), "Goes dry at": "stays OK" if j is None else f"{df['time'].iloc[j]:%a %I %p}",
+                       "Advice": adv})
+    fs = go.Figure()
+    for i, p_ in sim.items(): fs.add_trace(go.Scatter(x=df["time"], y=p_, name=f"Bed {i+1}", line=dict(width=3)))
+    fs.add_trace(go.Bar(x=df["time"], y=df["rain"] * 10, name="Rain (×10)", marker_color="rgba(58,123,213,.5)"))
+    fs.update_layout(height=300, hovermode="x unified", yaxis_title="Soil moisture %", paper_bgcolor="rgba(0,0,0,0)",
+                     plot_bgcolor="rgba(18,50,58,.5)", font=dict(color="#e8f4f2"))
+    st.plotly_chart(fs, width="stretch")
+    st.dataframe(pd.DataFrame(rows_w), width="stretch", hide_index=True)
+
+    st.subheader("Farm risk calendar")
+    risk = pd.DataFrame({"Heat 35°C+": (df["temp"] >= 35) * 1,
+                         "Fungal disease (humid and warm)": ((df["hum"] >= 85) & df["temp"].between(18, 28)) * 1,
+                         "Strong wind": (df["wind"] >= wlim) * 1, "Heavy rain 5 mm/h+": (df["rain"] >= 5) * 1})
+    fh = go.Figure(go.Heatmap(z=risk.T.values, x=df["time"], y=list(risk.columns),
+                              colorscale=[[0, "#12323a"], [1, "#ff6b6b"]], showscale=False))
+    fh.update_layout(height=230, margin=dict(l=0, r=0, t=10, b=0), paper_bgcolor="rgba(0,0,0,0)",
+                     font=dict(color="#e8f4f2"))
+    st.plotly_chart(fh, width="stretch")
+    tips = {"Heat 35°C+": "Shade net on the roof and water early morning.",
+            "Fungal disease (humid and warm)": "Water only in the morning, space plants for airflow, remove wet leaves.",
+            "Strong wind": "Stake tall plants and secure drip lines and shade nets.",
+            "Heavy rain 5 mm/h+": "Check roof drainage and pause irrigation."}
+    hit = False
+    for name_, tip in tips.items():
+        n_h = int(risk[name_].sum())
+        if n_h: hit = True; st.warning(f"**{name_}**: {n_h} hours in the next {horizon} h. {tip}")
+    if not hit: st.success("No weather risks in this window.")
+
+    if st.button("🤖 Ask AI for my 72-hour weather plan"):
+        with st.spinner("AI is thinking…"):
+            st.write(ask_ai("Using this forecast, give a simple hour-aware plan for the next 3 days: watering, "
+                            "protection and any disease risk. Mention the forecast confidence.",
+                            context_text() + f"\n\nForecast ({wname}, what-if {dT:+}°C, rain x{rx}): max temp {df['temp'].max():.0f}, "
+                            f"rain {df['rain'].sum():.1f} mm, peak wind {df['wind'].max():.0f}, confidence {conf:.0f}%.\n"
+                            + pd.DataFrame(rows_w).to_string(index=False)
+                            + "\nRisk hours: " + str({k_: int(v_) for k_, v_ in risk.sum().items()})))
