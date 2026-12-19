@@ -1,8 +1,10 @@
+
+
 """
 RoofDrip AI - Smart rooftop drip irrigation app (3D look, analytics, free Groq AI)
 Run:  streamlit run app.py
 """
-import os, time, random
+import os, time, random, json
 import numpy as np
 import pandas as pd
 import requests
@@ -10,6 +12,18 @@ import plotly.graph_objects as go
 import streamlit as st
 
 st.set_page_config(page_title="RoofDrip AI", page_icon="💧", layout="wide")
+
+# ------------------------------------------------------------------ GROQ FREE API KEY (private, not shown on the web page)
+# Option 1 (easiest): paste your free key between the quotes below.
+GROQ_API_KEY = ""
+# Option 2: Streamlit secrets or an environment variable named GROQ_API_KEY also work.
+if not GROQ_API_KEY:
+    try:
+        GROQ_API_KEY = st.secrets.get("GROQ_API_KEY", "")
+    except Exception:
+        GROQ_API_KEY = ""
+api_key = GROQ_API_KEY or os.getenv("GROQ_API_KEY", "")
+model = "llama-3.3-70b-versatile"   # free Groq model (fixed, not shown on the page)
 
 # ------------------------------------------------------------------ 3D LOOK (CSS)
 st.markdown("""
@@ -57,10 +71,6 @@ CROPS = {
 with st.sidebar:
     st.markdown("## 💧 RoofDrip AI")
     st.caption("Smart rooftop drip irrigation")
-    api_key = st.text_input("Groq API key (free)", type="password",
-                            value=os.getenv("GROQ_API_KEY", ""),
-                            help="Get one free at console.groq.com/keys")
-    model = st.selectbox("Free AI model", ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"])
     st.divider()
     place = st.text_input("Village / city", "Rawalpindi")
     lat = st.number_input("Latitude", value=33.60, format="%.4f")
@@ -93,8 +103,50 @@ if "beds" not in st.session_state or len(st.session_state.beds) != n_beds:
         wave = base[i] + 12 * np.sin(np.linspace(0, 6, 48) + i) - np.linspace(0, 8, 48)
         hist[f"Bed {i+1}"] = np.clip(wave + np.random.normal(0, 1.5, 48), 15, 95)
     st.session_state.hist = pd.DataFrame(hist, index=t)
+    st.session_state.iot = [{"temp": 30 + random.uniform(-2, 2), "ec": random.uniform(.8, 1.8),
+                             "ph": random.uniform(6.0, 7.2), "battery": random.uniform(60, 100),
+                             "rssi": random.randint(-80, -50), "flow": 0.0, "seen": time.time()}
+                            for _ in range(n_beds)]
 
 S = st.session_state
+S.setdefault("mqtt", {"log": [], "sent": 0, "dropped": 0})
+S.setdefault("faults", {})
+
+# ---- Virtual MQTT cloud (simulated broker for demo and testing, no internet needed)
+def mqtt_publish(topic, payload, qos=0, direction="device → cloud"):
+    m, loss = S.mqtt, st.session_state.get("loss_pct", 5) / 100
+    m["sent"] += 1
+    lost = random.random() < loss
+    if lost and qos >= 1:                      # QoS 1 retries once
+        lost = random.random() < loss
+    if lost: m["dropped"] += 1
+    m["log"].insert(0, {"time": time.strftime("%H:%M:%S"), "dir": direction, "topic": topic, "QoS": qos,
+                        "status": "dropped" if lost else "delivered", "ms": random.randint(40, 350),
+                        "payload": json.dumps(payload)})
+    del m["log"][150:]
+    return not lost
+
+def cloud_publish():
+    farm, qos = st.session_state.get("farm_id", "farm1"), st.session_state.get("qos", 0)
+    for i, b in enumerate(S.beds):
+        if S.faults.get(i, {}).get("offline"): continue
+        v = S.iot[i]
+        ok = mqtt_publish(f"roofdrip/{farm}/bed{i+1}/telemetry",
+                          {"moisture": round(b["moist"], 1), "temp": round(v["temp"], 1), "ec": round(v["ec"], 2),
+                           "ph": round(v["ph"], 1), "battery": round(v["battery"]), "rssi": v["rssi"],
+                           "valve": int(b["valve"])}, qos)
+        if ok: v["seen"] = time.time()
+
+def apply_faults():
+    for i, f in list(S.faults.items()):
+        if i >= n_beds: continue
+        b, v = S.beds[i], S.iot[i]
+        if f.get("offline"): v["seen"] = time.time() - 7200
+        if f.get("lowbat"): v["battery"] = 12.0
+        if f.get("salt"): v["ec"] = max(v["ec"], 3.1)
+        if "stuck" in f: b["moist"] = f["stuck"]
+        if f.pop("leak", False): b["moist"] = max(10, b["moist"] - 20)
+        if f.get("clog") and b["valve"]: b["moist"] = max(10, b["moist"] - 4.0)
 
 def tick():
     """Simulate (or read) one time step of sensors."""
@@ -103,6 +155,11 @@ def tick():
             data = requests.get(device_url, timeout=4).json()   # expects {"moisture":[..]}
             for i, m in enumerate(data["moisture"][:n_beds]):
                 S.beds[i]["moist"] = float(m)
+                for key in ("temp", "ec", "ph", "battery", "rssi", "flow"):
+                    if key in data and i < len(data[key]):
+                        S.iot[i][key] = float(data[key][i])
+                S.iot[i]["seen"] = time.time()
+            S.hist.loc[S.hist.index[-1] + pd.Timedelta(hours=1)] = {f"Bed {i+1}": b["moist"] for i, b in enumerate(S.beds)}
             return
         except Exception as e:
             st.sidebar.error(f"Device not reachable: {e}")
@@ -114,8 +171,26 @@ def tick():
             S.tank -= used
         else:
             b["moist"] = max(10, b["moist"] - random.uniform(0.4, 1.6))
+    for i, b in enumerate(S.beds):
+        v = S.iot[i]
+        v["temp"] = float(np.clip(v["temp"] + random.uniform(-.6, .6), 20, 45))
+        v["ec"] = float(np.clip(v["ec"] + random.uniform(-.03, .08) * (0.5 if b["valve"] else 1), .3, 4))
+        v["ph"] = float(np.clip(v["ph"] + random.uniform(-.05, .05), 4.5, 8.5))
+        v["battery"] = max(0, v["battery"] - .05)
+        v["rssi"] = int(np.clip(v["rssi"] + random.randint(-2, 2), -95, -40))
+        v["flow"] = liters_hr if b["valve"] and S.tank > 0 else 0.0
+    apply_faults()
+    cloud_publish()
     row = {f"Bed {i+1}": b["moist"] for i, b in enumerate(S.beds)}
     S.hist.loc[S.hist.index[-1] + pd.Timedelta(hours=1)] = row
+
+def send_valve(i, on):
+    """Send an open/close command to the real ESP32 (live mode only)."""
+    try:
+        base = device_url.rsplit("/", 1)[0]
+        requests.get(f"{base}/valve", params={"bed": i, "on": int(on)}, timeout=4)
+    except Exception as e:
+        st.sidebar.error(f"Valve command failed: {e}")
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def get_weather(lat, lon):
@@ -167,7 +242,7 @@ def plan():
 
 def ask_ai(question, context):
     if not api_key:
-        return "Please paste your free Groq API key in the left sidebar first."
+        return "The AI advisor is temporarily unavailable. Please try again later."
     try:
         from groq import Groq
         client = Groq(api_key=api_key)
@@ -271,20 +346,28 @@ k[4].markdown(card("Saved vs hose", f"{saved:.1f} L", "#9be564"), unsafe_allow_h
 if S.tank < tank_l * 0.15:
     st.warning("Tank is almost empty. Please refill it.")
 
-t1, t2, t3, t4, t5 = st.tabs(["🏠 3D Rooftop", "📊 Analytics", "🌦 Weather & Plan", "🤖 AI Advisor", "🔧 Setup guide"])
+t1, t2, t3, t4, t6, t9, t7, t8, t5 = st.tabs(["🏠 3D Rooftop", "📊 Analytics", "🌦 Weather & Plan", "🤖 AI Advisor",
+    "📡 IoT Hub", "☁ Virtual MQTT", "🔮 Predictions", "🧬 Crop Genomics", "🔧 Setup guide"])
 
 with t1:
     left, right = st.columns([3, 1.2])
-    left.plotly_chart(rooftop_3d(), use_container_width=True)
+    left.plotly_chart(rooftop_3d(), width="stretch")
     with right:
         st.markdown("**Valves** (tap to water)")
         for i, b in enumerate(S.beds):
-            b["valve"] = st.toggle(f"Bed {i+1} · {crop_names[i]}", b["valve"], key=f"v{i}")
+            new = st.toggle(f"Bed {i+1} · {crop_names[i]}", b["valve"], key=f"v{i}")
+            if new != b["valve"] and live and device_url:
+                send_valve(i, new)
+            elif new != b["valve"]:            # virtual cloud: command out, device acknowledges
+                tp = f"roofdrip/{st.session_state.get('farm_id', 'farm1')}/bed{i+1}"
+                mqtt_publish(tp + "/cmd", {"valve": int(new)}, 1, "cloud → device")
+                mqtt_publish(tp + "/ack", {"valve": int(new), "ok": True}, 1)
+            b["valve"] = new
         st.caption("Colour: red dry · yellow low · green good · blue wet")
     gcols = st.columns(min(n_beds, 4))
     for i, b in enumerate(S.beds):
         gcols[i % len(gcols)].plotly_chart(gauge(b["moist"], f"Bed {i+1}", moisture_color(b["moist"])),
-                                           use_container_width=True, key=f"g{i}")
+                                           width="stretch", key=f"g{i}")
 
 with t2:
     h = S.hist
@@ -294,18 +377,18 @@ with t2:
     fig.add_hline(y=50, line_dash="dot", line_color="#ffc857", annotation_text="Dry line")
     fig.update_layout(title="Soil moisture – last 48 hours", height=360, paper_bgcolor="rgba(0,0,0,0)",
                       plot_bgcolor="rgba(18,50,58,.5)", font=dict(color="#e8f4f2"))
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
     a, b_ = st.columns(2)
     wb = pd.DataFrame({"Bed": [f"Bed {i+1}" for i in range(n_beds)], "Litres": [x["litres"] for x in S.beds]})
     f2 = go.Figure(go.Bar(x=wb["Bed"], y=wb["Litres"], marker_color="#3fd0e0"))
     f2.update_layout(title="Water used per bed", height=300, paper_bgcolor="rgba(0,0,0,0)",
                      plot_bgcolor="rgba(18,50,58,.5)", font=dict(color="#e8f4f2"))
-    a.plotly_chart(f2, use_container_width=True)
+    a.plotly_chart(f2, width="stretch")
     z = h.tail(24).T.values
     f3 = go.Figure(go.Surface(z=z, colorscale="Tealgrn"))
     f3.update_layout(title="3D moisture surface (beds × hours)", height=300, margin=dict(l=0, r=0, t=40, b=0),
                      paper_bgcolor="rgba(0,0,0,0)", font=dict(color="#e8f4f2"))
-    b_.plotly_chart(f3, use_container_width=True)
+    b_.plotly_chart(f3, width="stretch")
     st.download_button("⬇ Download data (CSV)", h.to_csv().encode(), "roofdrip_data.csv")
 
 with t3:
@@ -318,9 +401,9 @@ with t3:
                             line=dict(color="#ff6b6b", dash="dot")))
     f4.update_layout(height=320, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(18,50,58,.5)",
                      font=dict(color="#e8f4f2"))
-    st.plotly_chart(f4, use_container_width=True)
+    st.plotly_chart(f4, width="stretch")
     st.subheader("Today's irrigation plan")
-    st.dataframe(plan(), use_container_width=True, hide_index=True)
+    st.dataframe(plan(), width="stretch", hide_index=True)
 
 with t4:
     st.caption("Ask anything. The AI sees your live beds, tank and weather.")
@@ -343,3 +426,294 @@ with t5:
 **ESP32 must answer at your URL with JSON like:** `{"moisture":[48,62,55,40]}`
 Turn on *Live sensor mode* in the sidebar and paste its address. Without hardware the app runs in demo mode.
 """)
+
+
+# ================================================================== IoT HUB
+KY = {"Tomato": 1.05, "Chilli": 1.1, "Spinach": 1.0, "Okra": 1.15, "Brinjal": 1.05, "Cucumber": 1.1, "Mint": .9}
+BASE_YIELD = {"Tomato": 8, "Chilli": 2.5, "Spinach": 3, "Okra": 2, "Brinjal": 6, "Cucumber": 6, "Mint": 3}  # kg/m² per season, typical
+
+def alerts():
+    out = []
+    for i, b in enumerate(S.beds):
+        n, v = f"Bed {i+1}", S.iot[i]
+        col = S.hist[n].tail(6).values
+        if time.time() - v["seen"] > 3600: out.append(("🔴", n, "Device offline for over 1 hour"))
+        if v["battery"] < 20: out.append(("🟠", n, f"Battery low ({v['battery']:.0f}%)"))
+        if v["rssi"] < -85: out.append(("🟠", n, f"Weak Wi-Fi signal ({v['rssi']:.0f} dBm)"))
+        if v["ec"] > 2.5: out.append(("🟠", n, f"Salty soil, EC {v['ec']:.1f} mS/cm. Flush with fresh water"))
+        if not 5.5 <= v["ph"] <= 7.5: out.append(("🟡", n, f"Soil pH {v['ph']:.1f} is outside 5.5 to 7.5"))
+        if len(col) >= 6 and np.ptp(col) < 0.05: out.append(("🔴", n, "Sensor reading is stuck. Check the probe"))
+        if len(col) >= 2 and col[-2] - col[-1] > 15: out.append(("🔴", n, "Sudden moisture drop. Possible leak or sensor fault"))
+        if b["valve"] and v["flow"] > 0 and len(col) >= 2 and col[-1] - col[-2] < 0.5:
+            out.append(("🟠", n, "Valve open but moisture not rising. Possible clogged emitter"))
+    if S.tank < tank_l * .15: out.append(("🔴", "Tank", "Water below 15%. Refill soon"))
+    return out
+
+with t6:
+    st.subheader("Connected devices")
+    rows = []
+    for i, b in enumerate(S.beds):
+        v = S.iot[i]
+        rows.append({"Device": f"ESP32-BED{i+1}", "Status": "🟢 online" if time.time() - v["seen"] < 3600 else "🔴 offline",
+                     "Soil %": round(b["moist"]), "Temp °C": round(v["temp"], 1), "EC mS/cm": round(v["ec"], 2),
+                     "pH": round(v["ph"], 1), "Battery %": round(v["battery"]), "Wi-Fi dBm": int(v["rssi"]),
+                     "Valve": "OPEN" if b["valve"] else "closed", "Flow L/h": round(v["flow"], 1)})
+    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+    al = alerts()
+    st.subheader(f"Smart alerts ({len(al)})")
+    if al:
+        for ic, n, msg in al: st.write(f"{ic} **{n}**: {msg}")
+    else:
+        st.success("All devices and beds look healthy.")
+    cA, cB = st.columns(2)
+    names = [f"Bed {i+1}" for i in range(n_beds)]
+    fe = go.Figure(go.Bar(x=names, y=[v["ec"] for v in S.iot], marker_color="#ffc857"))
+    fe.add_hline(y=2.5, line_dash="dot", line_color="#ff6b6b", annotation_text="Salt danger")
+    fe.update_layout(title="Soil salinity (EC)", height=280, paper_bgcolor="rgba(0,0,0,0)",
+                     plot_bgcolor="rgba(18,50,58,.5)", font=dict(color="#e8f4f2"))
+    cA.plotly_chart(fe, width="stretch")
+    fb = go.Figure(go.Bar(x=names, y=[v["battery"] for v in S.iot], marker_color="#9be564"))
+    fb.update_layout(title="Sensor battery %", height=280, paper_bgcolor="rgba(0,0,0,0)",
+                     plot_bgcolor="rgba(18,50,58,.5)", font=dict(color="#e8f4f2"))
+    cB.plotly_chart(fb, width="stretch")
+    with st.expander("ESP32 starter code (reads soil sensors, opens valves)"):
+        st.code('''#include <WiFi.h>
+#include <WebServer.h>
+const char* ssid = "YOUR_WIFI"; const char* pass = "YOUR_PASSWORD";
+int soilPins[4] = {34, 35, 32, 33}, relayPins[4] = {26, 27, 14, 12};
+WebServer server(80);
+void sendData() {            // app reads this: {"moisture":[48,62,55,40]}
+  String j = "{\\"moisture\\":[";
+  for (int i = 0; i < 4; i++) {
+    int pct = constrain(map(analogRead(soilPins[i]), 3200, 1300, 0, 100), 0, 100); // calibrate dry/wet
+    j += String(pct) + (i < 3 ? "," : "");
+  }
+  server.send(200, "application/json", j + "]}");
+}
+void valve() {               // app calls /valve?bed=0&on=1
+  int b = server.arg("bed").toInt();
+  digitalWrite(relayPins[b], server.arg("on") == "1" ? LOW : HIGH);
+  server.send(200, "text/plain", "ok");
+}
+void setup() {
+  for (int i = 0; i < 4; i++) { pinMode(relayPins[i], OUTPUT); digitalWrite(relayPins[i], HIGH); }
+  WiFi.begin(ssid, pass); while (WiFi.status() != WL_CONNECTED) delay(300);
+  server.on("/data", sendData); server.on("/valve", valve); server.begin();
+}
+void loop() { server.handleClient(); }''', language="cpp")
+        st.caption("Optional extra fields in the JSON: temp, ec, ph, battery, rssi, flow (one number per bed).")
+
+# ================================================================== PREDICTIVE ANALYTICS
+with t7:
+    st.subheader("When will each bed need water?")
+    fc, rows = {}, []
+    for i in range(n_beds):
+        n = f"Bed {i+1}"; cur = S.beds[i]["moist"]; low = CROPS[crop_names[i]]["low"]
+        diffs = np.diff(S.hist[n].tail(24).values); neg = diffs[diffs < 0]
+        slope = float(np.median(neg)) if len(neg) else -.5          # % lost per hour
+        sigma = float(max(np.std(neg), .3)) if len(neg) > 2 else .5
+        hrs = max(0.0, (cur - low) / -slope) if slope < 0 else 99
+        fc[n] = (cur, slope, sigma, low)
+        rows.append({"Bed": n, "Crop": crop_names[i], "Now %": round(cur), "Drying rate %/h": round(-slope, 2),
+                     "Hours until water needed": round(hrs, 1),
+                     "Water at": (pd.Timestamp.now() + pd.Timedelta(hours=hrs)).strftime("%a %I:%M %p")})
+    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+    pick = st.selectbox("Show 24-hour forecast for", list(fc))
+    cur, slope, sigma, low = fc[pick]; hh = np.arange(0, 25)
+    mid = np.clip(cur + slope * hh, 0, 100); band = 1.5 * sigma * np.sqrt(hh)
+    ff = go.Figure()
+    ff.add_trace(go.Scatter(x=hh, y=np.clip(mid + band, 0, 100), line=dict(width=0), showlegend=False))
+    ff.add_trace(go.Scatter(x=hh, y=np.clip(mid - band, 0, 100), fill="tonexty", line=dict(width=0),
+                            fillcolor="rgba(63,208,224,.25)", name="Likely range"))
+    ff.add_trace(go.Scatter(x=hh, y=mid, name="Forecast", line=dict(color="#3fd0e0", width=4)))
+    ff.add_hline(y=low, line_dash="dot", line_color="#ffc857", annotation_text="Water below this")
+    ff.update_layout(height=320, xaxis_title="Hours from now", yaxis_title="Soil moisture %",
+                     paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(18,50,58,.5)", font=dict(color="#e8f4f2"))
+    st.plotly_chart(ff, width="stretch")
+
+    st.subheader("Will the tank last? (7-day water budget)")
+    need = []
+    for k_ in range(7):
+        et, rain = d["et0_fao_evapotranspiration"].iloc[k_], d["precipitation_sum"].iloc[k_]
+        need.append(sum(max(0, et * CROPS[c]["kc"] - .8 * rain) * bed_area / .9 for c in crop_names))
+    left = S.tank - np.cumsum(need)
+    ft = go.Figure(go.Scatter(x=d["Date"], y=np.clip(left, 0, None), fill="tozeroy", line=dict(color="#3fd0e0", width=4)))
+    ft.update_layout(height=260, yaxis_title="Tank litres left", paper_bgcolor="rgba(0,0,0,0)",
+                     plot_bgcolor="rgba(18,50,58,.5)", font=dict(color="#e8f4f2"))
+    st.plotly_chart(ft, width="stretch")
+    empty = next((k_ for k_, v_ in enumerate(left) if v_ <= 0), None)
+    st.info(f"Expected use: about {np.mean(need):.0f} L per day. " +
+            (f"Tank runs empty around **{d['Date'].iloc[empty]}**. Plan a refill before then." if empty is not None
+             else "Tank should last the full 7 days."))
+
+    st.subheader("Yield outlook (FAO water-stress model)")
+    yr = []
+    for i in range(n_beds):
+        c = crop_names[i]; avg_m = S.hist[f"Bed {i+1}"].tail(48).mean()
+        ratio = float(np.clip(avg_m / (CROPS[c]["low"] + 10), 0, 1))
+        pot = BASE_YIELD[c] * bed_area; est = pot * max(0, 1 - KY[c] * (1 - ratio))
+        yr.append({"Bed": f"Bed {i+1}", "Crop": c, "Potential kg": round(pot, 1), "Expected kg": round(est, 1),
+                   "Loss from dry soil %": round(100 * (1 - est / pot), 1)})
+    yd = pd.DataFrame(yr)
+    fy = go.Figure([go.Bar(x=yd["Bed"], y=yd["Potential kg"], name="Potential", marker_color="#5b7077"),
+                    go.Bar(x=yd["Bed"], y=yd["Expected kg"], name="Expected now", marker_color="#9be564")])
+    fy.update_layout(barmode="group", height=280, paper_bgcolor="rgba(0,0,0,0)",
+                     plot_bgcolor="rgba(18,50,58,.5)", font=dict(color="#e8f4f2"))
+    st.plotly_chart(fy, width="stretch")
+    st.dataframe(yd, width="stretch", hide_index=True)
+    st.caption("Estimates use typical seasonal yields and the FAO-33 water-stress formula. They are guides, not guarantees.")
+    if st.button("🤖 Ask AI to explain these predictions"):
+        with st.spinner("AI is thinking…"):
+            st.write(ask_ai("Explain these predictions simply and give 3 actions for this week.",
+                            context_text() + "\n\nPredictions:\n" + pd.DataFrame(rows).to_string(index=False)
+                            + "\n\nYield:\n" + yd.to_string(index=False)))
+
+# ================================================================== CROP GENOMICS
+MARKERS = {   # marker: (what it does, {trait: weight})
+    "DREB2A": ("Drought and heat master switch", {"drought": 3, "heat": 2}),
+    "NCED":   ("Makes ABA hormone, closes leaf pores to save water", {"drought": 3}),
+    "P5CS":   ("Makes proline, protects cells from drying and salt", {"drought": 2, "salt": 2}),
+    "ERECTA": ("Leaf pore density, better water-use efficiency", {"drought": 2}),
+    "HSFA1":  ("Heat-shock regulator, protects proteins in heat", {"heat": 3}),
+    "SOS1":   ("Pumps sodium out of roots", {"salt": 3}),
+    "HKT1":   ("Keeps sodium out of leaves", {"salt": 2}),
+}
+ARCH = {   # allele dosage 0, 1 or 2 favourable copies
+    "Local landrace (drought-adapted)": {"DREB2A": 2, "NCED": 2, "P5CS": 1, "ERECTA": 1, "HSFA1": 1, "SOS1": 0, "HKT1": 1},
+    "High-yield hybrid":               {"DREB2A": 0, "NCED": 1, "P5CS": 0, "ERECTA": 0, "HSFA1": 1, "SOS1": 0, "HKT1": 0},
+    "Heat-tolerant line":              {"DREB2A": 1, "NCED": 0, "P5CS": 1, "ERECTA": 1, "HSFA1": 2, "SOS1": 0, "HKT1": 0},
+    "Salt-tolerant line":              {"DREB2A": 0, "NCED": 1, "P5CS": 2, "ERECTA": 0, "HSFA1": 0, "SOS1": 2, "HKT1": 2},
+}
+TRAITS = ["drought", "heat", "salt"]
+
+def trait_scores(g):
+    out = {}
+    for t in TRAITS:
+        num = sum(w[t] * g.get(m, 0) / 2 for m, (_, w) in MARKERS.items() if t in w)
+        den = sum(w[t] for _, (_, w) in MARKERS.items() if t in w)
+        out[t] = 100 * num / den
+    return out
+
+def env_stress(i):
+    low = CROPS[crop_names[i]]["low"] + 10
+    return {"drought": float(np.clip((low - S.beds[i]["moist"]) / low, 0, 1)),
+            "heat": float(np.clip((d["temperature_2m_max"].iloc[0] - 32) / 10, 0, 1)),
+            "salt": float(np.clip((S.iot[i]["ec"] - 1.5) / 2, 0, 1))}
+
+def ge_risk(sc, env):
+    p = 1.0
+    for t in TRAITS: p *= 1 - env[t] * (1 - sc[t] / 100)
+    return 100 * (1 - p)
+
+with t8:
+    st.subheader("Crop genetics meets live field conditions")
+    st.caption("Match each bed's plant genotype (its gene markers) with today's drought, heat and salt stress "
+               "to see risk and the best variety to plant.")
+    lines = dict(ARCH)
+    up = st.file_uploader("Optional: upload your seed's marker data (CSV with columns marker,dosage)", type="csv")
+    if up is not None:
+        try:
+            u = pd.read_csv(up); lines["My uploaded line"] = {str(r.marker): int(r.dosage) for r in u.itertuples()}
+        except Exception as e:
+            st.error(f"Could not read the CSV: {e}")
+    st.download_button("⬇ CSV template", "marker,dosage\n" + "\n".join(f"{m},1" for m in MARKERS), "genotype_template.csv")
+    gcol = st.columns(min(n_beds, 4)); chosen = []
+    for i in range(n_beds):
+        chosen.append(gcol[i % len(gcol)].selectbox(f"Bed {i+1} ({crop_names[i]}) genotype", list(lines), key=f"geno{i}"))
+    summ = []
+    for i in range(n_beds):
+        env = env_stress(i); sc = trait_scores(lines[chosen[i]]); r = ge_risk(sc, env)
+        best = min(lines, key=lambda k_: ge_risk(trait_scores(lines[k_]), env))
+        summ.append({"Bed": f"Bed {i+1}", "Genotype": chosen[i], "Drought tol.": round(sc["drought"]),
+                     "Heat tol.": round(sc["heat"]), "Salt tol.": round(sc["salt"]),
+                     "Stress risk %": round(r), "Best line for today": best,
+                     "Risk with best %": round(ge_risk(trait_scores(lines[best]), env))})
+    st.dataframe(pd.DataFrame(summ), width="stretch", hide_index=True)
+
+    sel = st.selectbox("Inspect bed", range(n_beds), format_func=lambda i: f"Bed {i+1} · {crop_names[i]}")
+    g = lines[chosen[sel]]; sc = trait_scores(g); env = env_stress(sel)
+    L, R = st.columns(2)
+    fr = go.Figure(go.Scatterpolar(r=[sc[t] for t in TRAITS] + [sc["drought"]],
+                   theta=["Drought", "Heat", "Salt", "Drought"], fill="toself", line=dict(color="#9be564")))
+    fr.add_trace(go.Scatterpolar(r=[100 * env[t] for t in TRAITS] + [100 * env["drought"]],
+                 theta=["Drought", "Heat", "Salt", "Drought"], fill="toself", line=dict(color="#ff6b6b"), name="Field stress today"))
+    fr.update_layout(title="Green: plant tolerance · Red: stress today", height=340, paper_bgcolor="rgba(0,0,0,0)",
+                     font=dict(color="#e8f4f2"), polar=dict(radialaxis=dict(range=[0, 100])), showlegend=False)
+    L.plotly_chart(fr, width="stretch")
+    gene_rows = []
+    for m, (what, w) in MARKERS.items():
+        e = max(env[t] for t in w); dose = g.get(m, 0)
+        state = ("▲ switched on, protecting" if dose > 0 else "⚠ no protection") if e > .3 else "idle, no stress"
+        gene_rows.append({"Marker": m, "Job": what, "Copies": f"{dose}/2", "Right now": state})
+    R.dataframe(pd.DataFrame(gene_rows), width="stretch", hide_index=True, height=300)
+    if sc["drought"] >= 70 and .1 < env["drought"] < .5:
+        advice = "Strong drought genes. You can try **deficit irrigation** and cut water by about 15%."
+    elif sc["drought"] < 40 and env["drought"] > .3:
+        advice = "Weak drought genes and the soil is dry. **Water earlier** and raise the dry-line by about 5%."
+    else:
+        advice = "Keep the normal irrigation plan for this genotype."
+    st.success(advice)
+    st.caption("The marker panel and line profiles are simplified educational references, not lab results. "
+               "For real decisions, upload your seed supplier's or a genotyping lab's marker data as CSV "
+               "(Pakistani options include NARC and NIGAB).")
+    if st.button("🤖 Ask AI for genotype and variety advice"):
+        with st.spinner("AI is thinking…"):
+            st.write(ask_ai("Explain this genotype result simply. Suggest which variety to plant next season, "
+                            "and any irrigation changes.",
+                            context_text() + f"\n\nBed {sel+1} genotype: {chosen[sel]} scores {sc}, today's stress {env}.\n"
+                            + pd.DataFrame(summ).to_string(index=False)))
+
+# ================================================================== VIRTUAL MQTT LAB (demo / testing)
+with t9:
+    st.subheader("Virtual MQTT cloud (test mode)")
+    st.caption("A simulated cloud broker. No internet, account or hardware needed. Virtual ESP32 devices publish "
+               "sensor data to topics, the app subscribes, and valve commands travel back the same way.")
+    q1, q2, q3 = st.columns(3)
+    farm = q1.text_input("Farm ID", "farm1", key="farm_id")
+    q2.slider("Packet loss %", 0, 60, 5, key="loss_pct")
+    q3.selectbox("QoS (0 = send once, 1 = retry once)", [0, 1], key="qos")
+    st.code(f"App subscribes:    roofdrip/{farm}/+/telemetry\nDevices subscribe: roofdrip/{farm}/+/cmd", language="text")
+
+    mq = S.mqtt; lg = pd.DataFrame(mq["log"])
+    ok_n = mq["sent"] - mq["dropped"]
+    k1, k2, k3, k4 = st.columns(4)
+    k1.markdown(card("Messages sent", mq["sent"]), unsafe_allow_html=True)
+    k2.markdown(card("Delivered", ok_n, "#9be564"), unsafe_allow_html=True)
+    k3.markdown(card("Dropped", f"{100 * mq['dropped'] / max(1, mq['sent']):.0f}%", "#ff6b6b"), unsafe_allow_html=True)
+    k4.markdown(card("Avg delay", f"{lg['ms'].mean():.0f} ms" if len(lg) else "–", "#ffc857"), unsafe_allow_html=True)
+
+    b1, b2 = st.columns(2)
+    if b1.button("▶ Run 6 steps (1 hour)"):
+        for _ in range(6): tick()
+        st.rerun()
+    if b2.button("🧹 Clear message log"):
+        S.mqtt = {"log": [], "sent": 0, "dropped": 0}; st.rerun()
+
+    st.markdown("**Fault injection** (then press *Next 10 min* and open the IoT Hub tab to see the alert)")
+    fa, fb, fc_ = st.columns([1, 2, 1])
+    fbed = fa.selectbox("Bed", range(n_beds), format_func=lambda i: f"Bed {i+1}")
+    FAULTS = {"Device goes offline": "offline", "Battery nearly dead": "lowbat", "Salty soil": "salt",
+              "Stuck sensor": "stuck", "Pipe leak": "leak", "Clogged emitter (open the valve first)": "clog"}
+    ftype = fb.selectbox("Fault", list(FAULTS))
+    if fc_.button("💥 Inject fault"):
+        key = FAULTS[ftype]
+        S.faults.setdefault(fbed, {})[key] = S.beds[fbed]["moist"] if key == "stuck" else True
+        st.toast(f"{ftype} injected on Bed {fbed+1}"); tick(); st.rerun()
+    if S.faults:
+        st.write("Active faults: " + ", ".join(f"Bed {i+1}: {', '.join(f)}" for i, f in S.faults.items() if f))
+        if st.button("✅ Clear all faults"):
+            S.faults.clear(); st.rerun()
+
+    if len(lg):
+        st.markdown("**Live message log** (valve switches in the 3D tab also appear here)")
+        st.dataframe(lg.head(30)[["time", "dir", "topic", "QoS", "status", "ms", "payload"]],
+                     width="stretch", hide_index=True)
+        fl = go.Figure(go.Scatter(y=lg[lg.status == "delivered"]["ms"].iloc[::-1].values, mode="lines+markers",
+                                  line=dict(color="#3fd0e0")))
+        fl.update_layout(title="Delivery delay (ms)", height=240, paper_bgcolor="rgba(0,0,0,0)",
+                         plot_bgcolor="rgba(18,50,58,.5)", font=dict(color="#e8f4f2"))
+        st.plotly_chart(fl, width="stretch")
+    else:
+        st.info("No messages yet. Press **Next 10 min** or **Run 6 steps** to start the virtual devices.")
+    st.caption("Going real later: swap this simulator for the paho-mqtt library and a free broker such as HiveMQ Cloud. "
+               "The topics and message format stay exactly the same.")
